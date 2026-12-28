@@ -1,10 +1,19 @@
 import * as THREE from 'three';
+import * as pdfjsLib from 'pdfjs-dist';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/build/pdf.worker.min.mjs';
 
 const COUNTDOWN_SECONDS = 3;
 const TEST_DURATION_SECONDS = 30;
+const FULL_SUITE_SECONDS = TEST_DURATION_SECONDS * 3;
 const BLADE_COUNT = 48000;
 const TERRAIN_SEGMENTS = 280;
 const TERRAIN_SIZE = 2200;
+const PDF_URL = '../assets/aistudio/PDF_Scroll_Test_100_Pages_24777a11.pdf';
+const PDF_PAGE_GAP_PX = 18;
+const PDF_MAX_CACHE_PAGES = 16;
+const PDF_MAX_CONCURRENT_RENDERS = 2;
 const STORAGE_KEY = 'device_benchmark_3d_gh_history_v1';
 
 const el = (id) => document.getElementById(id);
@@ -118,12 +127,44 @@ function formatTriPerSec(val) {
   return `${Math.round(val)} tri/s`;
 }
 
+function formatPagesPerSec(val) {
+  if (!Number.isFinite(val) || val <= 0) return '0.0';
+  return val.toFixed(1);
+}
+
+function computeAutoScrollPosition(elapsedSec, maxScrollPx, cycleDurationSec = TEST_DURATION_SECONDS) {
+  if (!Number.isFinite(maxScrollPx) || maxScrollPx <= 0 || cycleDurationSec <= 0) {
+    return { scrollTop: 0, direction: 'down' };
+  }
+  const safeElapsed = Math.max(0, elapsedSec);
+  const phase = (safeElapsed % cycleDurationSec) / cycleDurationSec;
+  const isDown = phase <= 0.5;
+  const linear = isDown ? phase * 2 : (1 - phase) * 2;
+  const eased = 0.5 - 0.5 * Math.cos(Math.PI * linear);
+  return {
+    scrollTop: eased * maxScrollPx,
+    direction: isDown ? 'down' : 'up',
+  };
+}
+
+function readHeapMemoryMb() {
+  const mem = performance.memory;
+  if (!mem || !Number.isFinite(mem.usedJSHeapSize) || mem.usedJSHeapSize <= 0) return null;
+  return mem.usedJSHeapSize / (1024 * 1024);
+}
+
+function formatPdfPageLabel(pageNum, totalPages) {
+  if (totalPages === 200) {
+    return `Mục ${Math.ceil(pageNum / 2)}/100 · PDF ${pageNum}/200`;
+  }
+  return `Trang ${pageNum}/${totalPages}`;
+}
+
 function createGrassScene(aspect) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#edf3f7');
   const camera = new THREE.PerspectiveCamera(42, aspect, 0.2, 420);
 
-  // Soft overcast sky dome
   const skyGeo = new THREE.SphereGeometry(280, 24, 16);
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -140,7 +181,6 @@ function createGrassScene(aspect) {
   });
   scene.add(new THREE.Mesh(skyGeo, skyMat));
 
-  // Rolling ground base cropped cleanly inside the grass crest so tips bristle against sky
   const gGeo = new THREE.PlaneGeometry(104, 64, 88, 56);
   gGeo.rotateX(-Math.PI / 2);
   const gp = gGeo.attributes.position;
@@ -151,10 +191,8 @@ function createGrassScene(aspect) {
     gp.setY(i, grassHillHeight(x, z));
   }
   gGeo.computeVertexNormals();
-  const gMat = new THREE.MeshBasicMaterial({ color: 0x1d3408 });
-  scene.add(new THREE.Mesh(gGeo, gMat));
+  scene.add(new THREE.Mesh(gGeo, new THREE.MeshBasicMaterial({ color: 0x1d3408 })));
 
-  // Curved tapered instanced grass blades (48,000 × 3 tris)
   const bladeGeo = new THREE.InstancedBufferGeometry();
   const pos = [];
   const uv = [];
@@ -397,11 +435,26 @@ function createTerrainScene(aspect) {
 }
 
 // Renderer init
+function detectSoftwareGl() {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const raw = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(raw);
+  } catch {
+    return true;
+  }
+}
+const isSoftwareGl = detectSoftwareGl();
+
 const root = el('webgl-root');
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({ antialias: !isSoftwareGl, powerPreference: 'high-performance' });
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 root.appendChild(renderer.domElement);
 
@@ -411,24 +464,305 @@ const scenes = {
 };
 
 let activeScene = 'grass';
-let phase = 'idle'; // idle | countdown | running-grass | running-terrain
-let mode = 'suite'; // suite | grass | terrain
+let phase = 'idle';
+let mode = 'suite';
 let runStartMs = 0;
 let grassSamples = [];
 let terrainSamples = [];
+let pdfSamples = [];
 let lastFrameMs = performance.now();
 let lastHudMs = 0;
-let smoothFps = 0;
+let smoothMs = 0;
 const bootMs = performance.now();
+
+// Virtualized PDF.js state
+const pdfStageEl = el('pdf-stage');
+const pdfScrollEl = el('pdf-scroll');
+const pdfStatusEl = el('pdf-status');
+const pdfStatusTextEl = el('pdf-status-text');
+const pdfPagesEl = el('pdf-pages');
+const pdfFileInputEl = el('pdf-file-input');
+
+let pdfDoc = null;
+let pdfLoadingTask = null;
+let pdfTotalPages = 0;
+let pdfPageAspect = 1.414;
+let pdfPageW = 720;
+let pdfPageH = 1018;
+let pdfLoading = false;
+let pdfError = '';
+let pdfDocLabel = '100 mục (200 trang PDF)';
+let pdfLoadToken = 0;
+let pdfSlots = new Map();
+let pdfActiveRenders = 0;
+let pdfRenderedCount = 0;
+let pdfRenderTimesMs = [];
+let pdfRenderEventsMs = [];
+let pdfPeakMemoryMb = null;
+let pdfCurrentPage = 1;
+let pdfDirection = 'down';
+let pdfRunStartMs = 0;
+let pdfColdResetDone = false;
+
+function clearPdfCache() {
+  for (const slot of pdfSlots.values()) {
+    slot.cancelled = true;
+    slot.div.remove();
+  }
+  pdfSlots.clear();
+  pdfPagesEl.innerHTML = '';
+}
+
+function layoutPdfPages() {
+  if (!pdfDoc || pdfTotalPages <= 0) return;
+  const viewW = pdfScrollEl.clientWidth || window.innerWidth;
+  pdfPageW = Math.min(760, Math.max(260, viewW - 40));
+  pdfPageH = Math.round(pdfPageW * pdfPageAspect);
+  const totalH = pdfTotalPages * (pdfPageH + PDF_PAGE_GAP_PX) - PDF_PAGE_GAP_PX;
+  pdfPagesEl.style.width = `${pdfPageW}px`;
+  pdfPagesEl.style.height = `${Math.max(0, totalH)}px`;
+  const stride = pdfPageH + PDF_PAGE_GAP_PX;
+  for (const [pageNum, slot] of pdfSlots.entries()) {
+    slot.div.style.top = `${(pageNum - 1) * stride}px`;
+    slot.div.style.width = `${pdfPageW}px`;
+    slot.div.style.height = `${pdfPageH}px`;
+  }
+}
+
+function resetPdfMetrics() {
+  pdfRenderedCount = 0;
+  pdfRenderTimesMs = [];
+  pdfRenderEventsMs = [];
+  pdfPeakMemoryMb = readHeapMemoryMb();
+  pdfCurrentPage = 1;
+  pdfDirection = 'down';
+  pdfScrollEl.scrollTop = 0;
+  clearPdfCache();
+}
+
+function setPdfStatus(msg, isHidden = false) {
+  pdfStatusTextEl.textContent = msg;
+  pdfStatusEl.classList.toggle('hidden', isHidden);
+  pdfPagesEl.classList.toggle('hidden', !isHidden);
+}
+
+async function openPdfSource(source, labelText) {
+  const token = ++pdfLoadToken;
+  pdfLoading = true;
+  pdfError = '';
+  clearPdfCache();
+  if (pdfDoc) {
+    try {
+      await pdfDoc.cleanup();
+    } catch {}
+    pdfDoc = null;
+  }
+  if (pdfLoadingTask) {
+    try {
+      await pdfLoadingTask.destroy();
+    } catch {}
+    pdfLoadingTask = null;
+  }
+  setPdfStatus('Đang nạp tài liệu PDF minh họa...', false);
+  try {
+    const task =
+      source instanceof ArrayBuffer
+        ? pdfjsLib.getDocument({ data: new Uint8Array(source) })
+        : pdfjsLib.getDocument({ url: source });
+    pdfLoadingTask = task;
+    const doc = await task.promise;
+    if (token !== pdfLoadToken) {
+      task.destroy().catch(() => {});
+      return;
+    }
+    pdfDoc = doc;
+    pdfTotalPages = doc.numPages;
+    const firstPage = await doc.getPage(1);
+    if (token !== pdfLoadToken) return;
+    const vp = firstPage.getViewport({ scale: 1 });
+    pdfPageAspect = vp.width > 0 ? vp.height / vp.width : 1.414;
+    pdfDocLabel =
+      labelText ||
+      (pdfTotalPages === 200 ? '100 mục (200 trang PDF)' : `${pdfTotalPages} trang PDF`);
+    pdfLoading = false;
+    setPdfStatus('', true);
+    layoutPdfPages();
+    syncPdfVisiblePages();
+    if (activeScene === 'pdf') {
+      el('detail-label').textContent = `PDF.js · ${pdfDocLabel}`;
+    }
+  } catch (err) {
+    if (token !== pdfLoadToken) return;
+    pdfLoading = false;
+    pdfError = 'Không tải được file PDF mặc định. Vui lòng chọn file PDF trên thiết bị.';
+    setPdfStatus(pdfError, false);
+    if (activeScene === 'pdf') {
+      el('detail-label').textContent = 'PDF.js · Chưa nạp tài liệu';
+    }
+  }
+}
+
+function ensurePdfLoaded() {
+  if (pdfDoc || pdfLoading) return;
+  openPdfSource(PDF_URL);
+}
+
+function getRollingPagesPerSec(nowMs) {
+  const cutoff = nowMs - 2500;
+  while (pdfRenderEventsMs.length && pdfRenderEventsMs[0] < cutoff) {
+    pdfRenderEventsMs.shift();
+  }
+  if (!pdfRenderEventsMs.length) return 0;
+  const elapsedSec =
+    phase === 'running-pdf'
+      ? Math.max(0.5, Math.min(2.5, (nowMs - pdfRunStartMs) / 1000))
+      : 2.5;
+  return pdfRenderEventsMs.length / elapsedSec;
+}
+
+async function renderPdfSlot(pageNum, slot) {
+  if (!pdfDoc || slot.rendered || slot.rendering || slot.cancelled) return;
+  slot.rendering = true;
+  pdfActiveRenders++;
+  const started = performance.now();
+  try {
+    const page = await pdfDoc.getPage(pageNum);
+    if (slot.cancelled || !pdfDoc) return;
+    const baseVp = page.getViewport({ scale: 1 });
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const scale = (pdfPageW / Math.max(1, baseVp.width)) * dpr;
+    const viewport = page.getViewport({ scale });
+    slot.canvas.width = Math.max(1, Math.floor(viewport.width));
+    slot.canvas.height = Math.max(1, Math.floor(viewport.height));
+    await page.render({ canvas: slot.canvas, viewport }).promise;
+    if (slot.cancelled) return;
+    slot.rendered = true;
+    const finished = performance.now();
+    pdfRenderedCount++;
+    pdfRenderEventsMs.push(finished);
+    pdfRenderTimesMs.push(finished - started);
+    if (pdfRenderTimesMs.length > 240) pdfRenderTimesMs.shift();
+    const mem = readHeapMemoryMb();
+    if (mem !== null && (pdfPeakMemoryMb === null || mem > pdfPeakMemoryMb)) {
+      pdfPeakMemoryMb = mem;
+    }
+  } catch {
+    // Ignore aborted renders during eviction
+  } finally {
+    slot.rendering = false;
+    pdfActiveRenders = Math.max(0, pdfActiveRenders - 1);
+    if (activeScene === 'pdf') {
+      syncPdfVisiblePages();
+    }
+  }
+}
+
+function syncPdfVisiblePages() {
+  if (!pdfDoc || pdfTotalPages <= 0 || activeScene !== 'pdf') return;
+  const scrollTop = pdfScrollEl.scrollTop;
+  const viewH = pdfScrollEl.clientHeight || window.innerHeight;
+  const stride = Math.max(1, pdfPageH + PDF_PAGE_GAP_PX);
+  const firstVis = Math.max(1, Math.floor(scrollTop / stride) + 1);
+  const lastVis = Math.min(pdfTotalPages, Math.ceil((scrollTop + viewH) / stride));
+  const centerPage = Math.max(
+    1,
+    Math.min(pdfTotalPages, Math.floor((scrollTop + viewH * 0.35) / stride) + 1),
+  );
+  pdfCurrentPage = centerPage;
+
+  const firstKeep = Math.max(1, firstVis - 1);
+  const lastKeep = Math.min(pdfTotalPages, lastVis + 2);
+  const now = performance.now();
+
+  const candidates = [];
+  for (let p = firstKeep; p <= lastKeep; p++) {
+    let slot = pdfSlots.get(p);
+    if (!slot) {
+      const div = document.createElement('div');
+      div.className = 'pdf-page-slot';
+      div.style.top = `${(p - 1) * stride}px`;
+      div.style.width = `${pdfPageW}px`;
+      div.style.height = `${pdfPageH}px`;
+      const canvas = document.createElement('canvas');
+      const tag = document.createElement('span');
+      tag.className = 'pdf-page-tag';
+      tag.textContent = formatPdfPageLabel(p, pdfTotalPages);
+      div.appendChild(canvas);
+      div.appendChild(tag);
+      pdfPagesEl.appendChild(div);
+      slot = { div, canvas, rendered: false, rendering: false, cancelled: false, lastUsed: now };
+      pdfSlots.set(p, slot);
+    } else {
+      slot.lastUsed = now;
+    }
+    if (!slot.rendered && !slot.rendering) {
+      candidates.push({ pageNum: p, dist: Math.abs(p - centerPage), slot });
+    }
+  }
+
+  candidates.sort((a, b) => a.dist - b.dist);
+  for (const c of candidates) {
+    if (pdfActiveRenders >= PDF_MAX_CONCURRENT_RENDERS) break;
+    renderPdfSlot(c.pageNum, c.slot);
+  }
+
+  if (pdfSlots.size > PDF_MAX_CACHE_PAGES) {
+    const evictable = Array.from(pdfSlots.entries())
+      .filter(([p, s]) => (p < firstKeep || p > lastKeep) && !s.rendering)
+      .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    while (pdfSlots.size > PDF_MAX_CACHE_PAGES && evictable.length) {
+      const [p, s] = evictable.shift();
+      s.cancelled = true;
+      s.div.remove();
+      pdfSlots.delete(p);
+    }
+  }
+}
+
+pdfScrollEl.addEventListener('scroll', () => {
+  if (activeScene === 'pdf' && phase !== 'running-pdf') {
+    syncPdfVisiblePages();
+  }
+});
+
+pdfFileInputEl?.addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    await openPdfSource(buf, file.name);
+  } catch {}
+});
 
 function setPreview(id) {
   activeScene = id;
   el('nav-grass').classList.toggle('active', id === 'grass');
   el('nav-terrain').classList.toggle('active', id === 'terrain');
+  el('nav-pdf').classList.toggle('active', id === 'pdf');
   el('card-grass').classList.toggle('active', id === 'grass');
   el('card-terrain').classList.toggle('active', id === 'terrain');
-  el('idle-label').textContent = id === 'grass' ? 'Bài 1 · Grass Rendering Test' : 'Bài 2 · Terrain Rendering Test';
-  el('detail-label').textContent = scenes[id].detail;
+  el('card-pdf').classList.toggle('active', id === 'pdf');
+  pdfStageEl.classList.toggle('hidden', id !== 'pdf');
+  root.classList.toggle('hidden', id === 'pdf');
+  if (id === 'grass') {
+    el('idle-label').textContent = 'Bài 1 · Grass Rendering Test';
+    el('detail-label').textContent = scenes.grass.detail;
+  } else if (id === 'terrain') {
+    el('idle-label').textContent = 'Bài 2 · Terrain Rendering Test';
+    el('detail-label').textContent = scenes.terrain.detail;
+  } else {
+    el('idle-label').textContent = 'Bài 3 · PDF Scroll page Test';
+    el('detail-label').textContent = pdfDoc
+      ? `PDF.js · ${pdfDocLabel}`
+      : pdfError
+        ? 'PDF.js · Chưa nạp tài liệu'
+        : 'PDF.js · Đang nạp...';
+    ensurePdfLoaded();
+    requestAnimationFrame(() => {
+      layoutPdfPages();
+      syncPdfVisiblePages();
+    });
+  }
 }
 
 function summarize(samples, trisFallback) {
@@ -436,10 +770,12 @@ function summarize(samples, trisFallback) {
   const sorted = samples.map((s) => s.fps).sort((a, b) => a - b);
   const low1Count = Math.max(1, Math.floor(sorted.length * 0.01));
   const avgFps = samples.length / TEST_DURATION_SECONDS;
+  const avgMs = samples.reduce((a, b) => a + b.ms, 0) / samples.length;
   const avgTriSec = samples.reduce((a, b) => a + b.triSec, 0) / samples.length;
   const peakTriSec = Math.max(...samples.map((s) => s.triSec));
   return {
     avgFps: Number(avgFps.toFixed(1)),
+    avgMs: Number(avgMs.toFixed(1)),
     low1: Number((sorted.slice(0, low1Count).reduce((a, b) => a + b, 0) / low1Count).toFixed(1)),
     minFps: Number(sorted[0].toFixed(1)),
     maxFps: Number(sorted[sorted.length - 1].toFixed(1)),
@@ -447,6 +783,31 @@ function summarize(samples, trisFallback) {
     peakTriSec: Math.round(peakTriSec),
     tris: trisFallback,
   };
+}
+
+function summarizePdf(samples) {
+  const base = summarize(samples, 0);
+  if (!base) return null;
+  const avgPageRenderMs = pdfRenderTimesMs.length
+    ? Number((pdfRenderTimesMs.reduce((a, b) => a + b, 0) / pdfRenderTimesMs.length).toFixed(1))
+    : 0;
+  return {
+    ...base,
+    pagesRendered: pdfRenderedCount,
+    pagesPerSec: Number((pdfRenderedCount / TEST_DURATION_SECONDS).toFixed(2)),
+    avgPageRenderMs,
+    peakMemoryMb: pdfPeakMemoryMb !== null ? Number(pdfPeakMemoryMb.toFixed(1)) : null,
+    pdfPageCount: pdfTotalPages,
+  };
+}
+
+function calculateScore(g, t, p) {
+  const parts = [];
+  if (g) parts.push(g.avgFps * 6 + g.low1 * 2);
+  if (t) parts.push(t.avgFps * 5 + t.avgTriSec / 1e5);
+  if (p) parts.push(p.avgFps * 5 + p.pagesPerSec * 25);
+  if (!parts.length) return 0;
+  return Math.round(parts.reduce((a, b) => a + b, 0) / parts.length);
 }
 
 function loadHistory() {
@@ -467,6 +828,7 @@ function showResults(record) {
   } else {
     const g = display.grass;
     const t = display.terrain;
+    const p = display.pdf;
     const rows = history
       .slice(0, 8)
       .map(
@@ -475,7 +837,8 @@ function showResults(record) {
           <td>${new Date(r.ts).toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</td>
           <td class="num">${r.grass ? r.grass.avgFps.toFixed(1) : '—'}</td>
           <td class="num">${r.terrain ? r.terrain.avgFps.toFixed(1) : '—'}</td>
-          <td class="num">${r.terrain ? formatTriPerSec(r.terrain.avgTriSec) : '—'}</td>
+          <td class="num">${r.pdf ? r.pdf.avgFps.toFixed(1) : '—'}</td>
+          <td class="num">${r.pdf ? formatPagesPerSec(r.pdf.pagesPerSec) : '—'}</td>
           <td class="num">${r.score}</td>
         </tr>`,
       )
@@ -486,7 +849,7 @@ function showResults(record) {
           <p class="eyebrow">Điểm tổng hợp</p>
           <span class="score-num">${display.score}</span>
         </div>
-        <button id="rerun-btn" type="button" class="btn-primary">Chạy lại (60s)</button>
+        <button id="rerun-btn" type="button" class="btn-primary">Chạy lại (90s)</button>
       </div>
       <div class="results-grid">
         <div class="result-card">
@@ -509,9 +872,19 @@ function showResults(record) {
             <div><p class="eyebrow">1% Low</p><p class="stat-val">${t.low1.toFixed(1)}</p></div>
           </div>` : `<p class="eyebrow">Chưa chạy bài 2</p>`}
         </div>
+        <div class="result-card">
+          <p class="eyebrow">Bài 3 · 30s · PDF.js · Trung bình</p>
+          <h3>PDF Scroll page Test</h3>
+          ${p ? `<div class="stat-grid">
+            <div><p class="eyebrow">Avg FPS</p><p class="stat-val">${p.avgFps.toFixed(1)}</p></div>
+            <div><p class="eyebrow">Trang/giây</p><p class="stat-val">${formatPagesPerSec(p.pagesPerSec)}</p></div>
+            <div><p class="eyebrow">ms/frame</p><p class="stat-val">${p.avgMs.toFixed(1)} ms</p></div>
+            <div><p class="eyebrow">${p.peakMemoryMb !== null ? 'Bộ nhớ đỉnh' : 'Render/trang'}</p><p class="stat-val">${p.peakMemoryMb !== null ? `${p.peakMemoryMb.toFixed(0)} MB` : `${p.avgPageRenderMs.toFixed(1)} ms`}</p></div>
+          </div>` : `<p class="eyebrow">Chưa chạy bài 3</p>`}
+        </div>
       </div>
       <table class="history-table">
-        <thead><tr><th>Thời gian</th><th class="num">Grass FPS</th><th class="num">Terrain FPS</th><th class="num">Terrain Tri/s</th><th class="num">Điểm</th></tr></thead>
+        <thead><tr><th>Thời gian</th><th class="num">Grass FPS</th><th class="num">Terrain FPS</th><th class="num">PDF FPS</th><th class="num">PDF Trang/s</th><th class="num">Điểm</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>`;
     el('rerun-btn')?.addEventListener('click', () => startRun('suite'));
@@ -522,7 +895,8 @@ function showResults(record) {
 function setUiState(next) {
   const idle = next === 'idle';
   const count = next === 'countdown';
-  const run = next === 'running-grass' || next === 'running-terrain';
+  const run = next === 'running-grass' || next === 'running-terrain' || next === 'running-pdf';
+  const runPdf = next === 'running-pdf';
   el('top-bar').classList.toggle('hidden', !idle);
   el('idle-readout').classList.toggle('hidden', !idle);
   el('dock-wrap').classList.toggle('hidden', !idle);
@@ -530,42 +904,105 @@ function setUiState(next) {
   el('run-hud-left').classList.toggle('hidden', !run);
   el('run-hud-right').classList.toggle('hidden', !run);
   el('progress-rail').classList.toggle('hidden', !run);
+  el('run-sub2-box').classList.toggle('hidden', !runPdf);
+  el('run-extra').classList.toggle('hidden', !runPdf);
+  pdfScrollEl.classList.toggle('running', runPdf);
+}
+
+function updateForceLandscape() {
+  const active =
+    phase === 'countdown' ||
+    phase === 'running-grass' ||
+    phase === 'running-terrain' ||
+    phase === 'running-pdf';
+  const isPortrait = window.innerHeight > window.innerWidth;
+  document.body.classList.toggle('force-landscape', active && isPortrait);
+  document.body.dataset.landscape = active && isPortrait ? 'rotated' : 'natural';
+  requestAnimationFrame(() => {
+    resizeRenderer();
+    if (activeScene === 'pdf') {
+      layoutPdfPages();
+      syncPdfVisiblePages();
+    }
+  });
+}
+
+function resizeRenderer() {
+  const w = Math.max(1, root.clientWidth || window.innerWidth);
+  const h = Math.max(1, root.clientHeight || window.innerHeight);
+  renderer.setSize(w, h);
+  scenes.grass.camera.aspect = w / h;
+  scenes.grass.camera.updateProjectionMatrix();
+  scenes.terrain.camera.aspect = w / h;
+  scenes.terrain.camera.updateProjectionMatrix();
+}
+
+async function enterFullscreenAndLandscape() {
+  try {
+    const docEl = document.documentElement;
+    if (!document.fullscreenElement && docEl.requestFullscreen) {
+      await docEl.requestFullscreen({ navigationUI: 'hide' }).catch(async () => {
+        await docEl.requestFullscreen?.().catch(() => {});
+      });
+    }
+  } catch {}
+  try {
+    if (screen.orientation && typeof screen.orientation.lock === 'function') {
+      await screen.orientation.lock('landscape');
+    }
+  } catch {}
+}
+
+function exitFullscreenAndUnlock() {
+  document.body.classList.remove('force-landscape');
+  document.body.dataset.landscape = 'natural';
+  try {
+    screen.orientation?.unlock?.();
+  } catch {}
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  requestAnimationFrame(() => {
+    resizeRenderer();
+    if (activeScene === 'pdf') {
+      layoutPdfPages();
+      syncPdfVisiblePages();
+    }
+  });
 }
 
 function startRun(runMode) {
   mode = runMode;
   grassSamples = [];
   terrainSamples = [];
+  pdfSamples = [];
+  pdfColdResetDone = false;
   runStartMs = performance.now();
   phase = 'countdown';
   el('results-modal').classList.add('hidden');
-  setPreview(mode === 'terrain' ? 'terrain' : 'grass');
+  const startScene = mode === 'terrain' ? 'terrain' : mode === 'pdf' ? 'pdf' : 'grass';
+  setPreview(startScene);
+  if (mode === 'suite' || mode === 'pdf') {
+    ensurePdfLoaded();
+  }
   setUiState('countdown');
-  document.documentElement.requestFullscreen?.().catch(() => {});
+  updateForceLandscape();
+  enterFullscreenAndLandscape().then(() => updateForceLandscape());
 }
 
 function stopRun() {
   phase = 'idle';
   setUiState('idle');
-  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  exitFullscreenAndUnlock();
 }
 
 function finishRun() {
   phase = 'idle';
   setUiState('idle');
-  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  exitFullscreenAndUnlock();
   const g = mode === 'suite' || mode === 'grass' ? summarize(grassSamples, scenes.grass.tris) : null;
   const t = mode === 'suite' || mode === 'terrain' ? summarize(terrainSamples, scenes.terrain.tris) : null;
-  const score = Math.round(
-    g && t
-      ? (g.avgFps * 6 + g.low1 * 2) * 0.5 + (t.avgFps * 5 + t.avgTriSec / 1e5) * 0.5
-      : g
-        ? g.avgFps * 6 + g.low1 * 2
-        : t
-          ? t.avgFps * 5 + t.avgTriSec / 1e5
-          : 0,
-  );
-  const record = { ts: Date.now(), mode, grass: g, terrain: t, score };
+  const p = mode === 'suite' || mode === 'pdf' ? summarizePdf(pdfSamples) : null;
+  const score = calculateScore(g, t, p);
+  const record = { ts: Date.now(), mode, grass: g, terrain: t, pdf: p, score };
   try {
     const next = [record, ...loadHistory()].slice(0, 12);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -573,15 +1010,17 @@ function finishRun() {
   showResults(record);
 }
 
-// Wire controls
 el('nav-grass').addEventListener('click', () => setPreview('grass'));
 el('nav-terrain').addEventListener('click', () => setPreview('terrain'));
+el('nav-pdf').addEventListener('click', () => setPreview('pdf'));
 el('preview-grass-btn').addEventListener('click', () => setPreview('grass'));
 el('preview-terrain-btn').addEventListener('click', () => setPreview('terrain'));
+el('preview-pdf-btn').addEventListener('click', () => setPreview('pdf'));
 el('start-suite-btn').addEventListener('click', () => startRun('suite'));
 el('dock-start-btn').addEventListener('click', () => startRun('suite'));
 el('run-grass-btn').addEventListener('click', () => startRun('grass'));
 el('run-terrain-btn').addEventListener('click', () => startRun('terrain'));
+el('run-pdf-btn').addEventListener('click', () => startRun('pdf'));
 el('cancel-countdown-btn').addEventListener('click', stopRun);
 el('stop-run-btn').addEventListener('click', stopRun);
 el('nav-results').addEventListener('click', () => showResults(null));
@@ -595,17 +1034,23 @@ el('dock-toggle').addEventListener('click', () => {
 });
 
 window.addEventListener('resize', () => {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  renderer.setSize(w, h);
-  scenes.grass.camera.aspect = w / h;
-  scenes.grass.camera.updateProjectionMatrix();
-  scenes.terrain.camera.aspect = w / h;
-  scenes.terrain.camera.updateProjectionMatrix();
+  updateForceLandscape();
+  resizeRenderer();
+  if (activeScene === 'pdf') {
+    layoutPdfPages();
+    syncPdfVisiblePages();
+  }
+});
+window.addEventListener('orientationchange', () => {
+  updateForceLandscape();
+  resizeRenderer();
+  if (activeScene === 'pdf') {
+    layoutPdfPages();
+    syncPdfVisiblePages();
+  }
 });
 
 function animate() {
-  requestAnimationFrame(animate);
   const now = performance.now();
   const dtMs = Math.max(1, now - lastFrameMs);
   lastFrameMs = now;
@@ -617,76 +1062,177 @@ function animate() {
       phase = 'countdown';
       el('countdown-digit').textContent = String(Math.max(1, Math.ceil(COUNTDOWN_SECONDS - runSec)));
       el('countdown-subtitle').textContent =
-        mode === 'suite' ? 'Chuẩn bị chạy tự động 60s toàn màn hình' : 'Chuẩn bị chạy bài test 30s';
+        mode === 'suite' ? 'Chuẩn bị chạy tự động 90s toàn màn hình' : 'Chuẩn bị chạy bài test 30s';
       el('countdown-test').textContent =
-        mode === 'terrain' ? 'Bài 2 · Terrain Rendering Test' : 'Bài 1 · Grass Rendering Test';
+        mode === 'terrain'
+          ? 'Bài 2 · Terrain Rendering Test'
+          : mode === 'pdf'
+            ? 'Bài 3 · PDF Scroll page Test'
+            : 'Bài 1 · Grass Rendering Test';
     } else {
       const testSec = runSec - COUNTDOWN_SECONDS;
-      const totalSec = mode === 'suite' ? TEST_DURATION_SECONDS * 2 : TEST_DURATION_SECONDS;
+      const totalSec = mode === 'suite' ? FULL_SUITE_SECONDS : TEST_DURATION_SECONDS;
       if (testSec >= totalSec) {
         finishRun();
-      } else if (mode === 'suite' && testSec >= TEST_DURATION_SECONDS) {
-        if (phase !== 'running-terrain') {
-          phase = 'running-terrain';
-          setPreview('terrain');
-          setUiState(phase);
+      } else {
+        let nextPhase = 'running-grass';
+        if (mode === 'suite') {
+          if (testSec >= TEST_DURATION_SECONDS * 2) nextPhase = 'running-pdf';
+          else if (testSec >= TEST_DURATION_SECONDS) nextPhase = 'running-terrain';
+          else nextPhase = 'running-grass';
+        } else if (mode === 'terrain') {
+          nextPhase = 'running-terrain';
+        } else if (mode === 'pdf') {
+          nextPhase = 'running-pdf';
         }
-      } else if (mode === 'terrain') {
-        if (phase !== 'running-terrain') {
-          phase = 'running-terrain';
-          setPreview('terrain');
-          setUiState(phase);
-        }
-      } else if (phase !== 'running-grass') {
-        phase = 'running-grass';
-        setPreview('grass');
-        setUiState(phase);
-      }
 
-      if (phase === 'running-grass' || phase === 'running-terrain') {
-        const pSec = mode === 'suite' && phase === 'running-terrain' ? testSec - TEST_DURATION_SECONDS : testSec;
+        if (phase !== nextPhase) {
+          phase = nextPhase;
+          const nextScene =
+            nextPhase === 'running-terrain'
+              ? 'terrain'
+              : nextPhase === 'running-pdf'
+                ? 'pdf'
+                : 'grass';
+          setPreview(nextScene);
+          setUiState(nextPhase);
+          if (nextPhase === 'running-pdf' && !pdfColdResetDone) {
+            pdfColdResetDone = true;
+            pdfRunStartMs = now;
+            resetPdfMetrics();
+            layoutPdfPages();
+            syncPdfVisiblePages();
+          }
+        }
+
+        const pSec =
+          mode === 'suite'
+            ? phase === 'running-pdf'
+              ? testSec - TEST_DURATION_SECONDS * 2
+              : phase === 'running-terrain'
+                ? testSec - TEST_DURATION_SECONDS
+                : testSec
+            : testSec;
+
         el('run-title').textContent =
           mode === 'suite'
             ? phase === 'running-grass'
-              ? 'Bài 1/2 · Grass Rendering Test'
-              : 'Bài 2/2 · Terrain Rendering Test'
+              ? 'Bài 1/3 · Grass Rendering Test'
+              : phase === 'running-terrain'
+                ? 'Bài 2/3 · Terrain Rendering Test'
+                : 'Bài 3/3 · PDF Scroll page Test'
             : phase === 'running-grass'
               ? 'Grass Rendering Test'
-              : 'Terrain Rendering Test';
+              : phase === 'running-terrain'
+                ? 'Terrain Rendering Test'
+                : 'PDF Scroll page Test';
         el('run-phase-clock').textContent = `${formatClock(pSec)} / 0:30`;
-        el('run-total-clock').textContent = mode === 'suite' ? `Tổng ${formatClock(testSec)} / 1:00` : '';
+        el('run-total-clock').textContent = mode === 'suite' ? `Tổng ${formatClock(testSec)} / 1:30` : '';
         el('progress-fill').style.width = `${Math.min(100, (testSec / totalSec) * 100).toFixed(2)}%`;
-        el('progress-fill').style.background = phase === 'running-grass' ? '#78b326' : '#e6be6c';
+        el('progress-fill').style.background =
+          phase === 'running-grass'
+            ? '#78b326'
+            : phase === 'running-terrain'
+              ? '#e6be6c'
+              : '#5fa8ff';
+
+        if (phase === 'running-pdf' && pdfDoc) {
+          const maxScroll = Math.max(0, pdfScrollEl.scrollHeight - pdfScrollEl.clientHeight);
+          const pos = computeAutoScrollPosition(pSec, maxScroll, TEST_DURATION_SECONDS);
+          pdfScrollEl.scrollTop = pos.scrollTop;
+          pdfDirection = pos.direction;
+          syncPdfVisiblePages();
+        }
       }
     }
   }
 
-  const sc = scenes[activeScene];
-  sc.update(elapsed);
-  renderer.render(sc.scene, sc.camera);
+  let tris = 0;
+  if (activeScene !== 'pdf') {
+    const sc = scenes[activeScene];
+    sc.update(elapsed);
+    renderer.render(sc.scene, sc.camera);
+    tris = renderer.info.render.triangles || sc.tris;
+  }
 
   const instFps = Math.min(240, 1000 / dtMs);
-  smoothFps = smoothFps === 0 ? instFps : smoothFps * 0.85 + instFps * 0.15;
-  const tris = renderer.info.render.triangles || sc.tris;
+  smoothMs = smoothMs === 0 ? dtMs : smoothMs * 0.8 + dtMs * 0.2;
+  const smoothFps = Math.min(240, 1000 / Math.max(1, smoothMs));
   const triSec = tris * instFps;
+  const rollingPagesSec = activeScene === 'pdf' ? getRollingPagesPerSec(now) : 0;
 
   if (phase === 'running-grass') grassSamples.push({ fps: instFps, ms: dtMs, triSec });
   if (phase === 'running-terrain') terrainSamples.push({ fps: instFps, ms: dtMs, triSec });
+  if (phase === 'running-pdf') {
+    const mem = readHeapMemoryMb();
+    if (mem !== null && (pdfPeakMemoryMb === null || mem > pdfPeakMemoryMb)) {
+      pdfPeakMemoryMb = mem;
+    }
+    pdfSamples.push({ fps: instFps, ms: dtMs, triSec: 0, pagesPerSec: rollingPagesSec });
+  }
 
   if (now - lastHudMs >= 160) {
     lastHudMs = now;
     el('idle-fps').textContent = `${smoothFps.toFixed(1)} FPS`;
-    el('idle-tri').textContent = formatTriPerSec(tris * smoothFps);
+    el('idle-sub').textContent =
+      activeScene === 'pdf'
+        ? pdfDoc
+          ? `${formatPdfPageLabel(pdfCurrentPage, pdfTotalPages)}`
+          : 'PDF.js'
+        : formatTriPerSec(tris * smoothFps);
     el('run-fps').textContent = smoothFps.toFixed(1);
     if (phase === 'running-terrain') {
       el('run-sub-label').textContent = 'Triangles/s';
       el('run-sub-val').textContent = formatTriPerSec(tris * smoothFps);
+    } else if (phase === 'running-pdf') {
+      el('run-sub-label').textContent = 'ms/frame';
+      el('run-sub-val').textContent = `${smoothMs.toFixed(1)} ms`;
+      el('run-sub2-val').textContent = formatPagesPerSec(rollingPagesSec);
+      const dirText = pdfDirection === 'down' ? 'Cuộn xuống ↓' : 'Cuộn lên ↑';
+      el('run-extra').textContent = pdfDoc
+        ? `${formatPdfPageLabel(pdfCurrentPage, pdfTotalPages)} · ${dirText}`
+        : 'Đang nạp PDF...';
     } else {
       el('run-sub-label').textContent = 'Frame time';
-      el('run-sub-val').textContent = `${dtMs.toFixed(1)} ms`;
+      el('run-sub-val').textContent = `${smoothMs.toFixed(1)} ms`;
     }
+  }
+
+  if (isSoftwareGl && activeScene !== 'pdf') {
+    afterDraw(animate);
+  } else {
+    requestAnimationFrame(animate);
   }
 }
 
-setPreview('grass');
+function afterDraw(cb) {
+  const gl = renderer.getContext();
+  if (typeof gl.fenceSync === 'function') {
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        setTimeout(poll, 8);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        setTimeout(cb, 80);
+      }
+    };
+    setTimeout(poll, 8);
+  } else {
+    setTimeout(cb, 80);
+  }
+}
+
+const initParams = new URLSearchParams(window.location.search);
+const initTest = initParams.get('test');
+if (initTest === 'terrain' || initTest === 'pdf') {
+  setPreview(initTest);
+} else {
+  setPreview('grass');
+}
+if (initParams.get('autostart') === '1') {
+  startRun(initTest === 'grass' || initTest === 'terrain' || initTest === 'pdf' ? initTest : 'suite');
+}
 animate();
