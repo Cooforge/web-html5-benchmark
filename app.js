@@ -420,7 +420,6 @@ let lastFrameMs = performance.now();
 let lastHudMs = 0;
 let smoothFps = 0;
 const bootMs = performance.now();
-const isTouch = window.matchMedia('(pointer: coarse)').matches;
 
 function setPreview(id) {
   activeScene = id;
@@ -542,43 +541,19 @@ function startRun(runMode) {
   el('results-modal').classList.add('hidden');
   setPreview(mode === 'terrain' ? 'terrain' : 'grass');
   setUiState('countdown');
-  applyViewport();
-  lockLandscape();
-}
-
-// Toàn màn hình rồi khóa ngang (khóa hướng chỉ chạy được khi đã toàn màn hình)
-async function lockLandscape() {
-  try {
-    if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.();
-  } catch {}
-  if (phase === 'idle') return releaseLandscape(); // đã bấm Hủy trong lúc chờ
-  try {
-    // 'landscape-primary': khóa cứng một chiều, con quay không xoay được nữa
-    await screen.orientation.lock('landscape-primary');
-  } catch {
-    // Thiết bị không hỗ trợ: applyViewport() sẽ xoay giao diện bằng CSS
-  }
-}
-
-function releaseLandscape() {
-  try {
-    screen.orientation?.unlock?.();
-  } catch {}
-  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  document.documentElement.requestFullscreen?.().catch(() => {});
 }
 
 function stopRun() {
   phase = 'idle';
   setUiState('idle');
-  releaseLandscape();
-  applyViewport();
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
 }
 
 function finishRun() {
   phase = 'idle';
   setUiState('idle');
-  releaseLandscape();
-  applyViewport();
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
   const g = mode === 'suite' || mode === 'grass' ? summarize(grassSamples, scenes.grass.tris) : null;
   const t = mode === 'suite' || mode === 'terrain' ? summarize(terrainSamples, scenes.terrain.tris) : null;
   const score = Math.round(
@@ -619,23 +594,15 @@ el('dock-toggle').addEventListener('click', () => {
   el('dock-toggle').setAttribute('aria-expanded', String(!collapsed));
 });
 
-function applyViewport() {
-  // Đang chạy test mà màn hình cảm ứng vẫn dọc thì tự xoay giao diện 90°
-  const rotate = phase !== 'idle' && isTouch && window.innerHeight > window.innerWidth;
-  const w = rotate ? window.innerHeight : window.innerWidth;
-  const h = rotate ? window.innerWidth : window.innerHeight;
-  const html = document.documentElement;
-  html.classList.toggle('force-landscape', rotate);
-  html.style.setProperty('--app-w', `${w}px`);
-  html.style.setProperty('--app-h', `${h}px`);
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
   renderer.setSize(w, h);
   scenes.grass.camera.aspect = w / h;
   scenes.grass.camera.updateProjectionMatrix();
   scenes.terrain.camera.aspect = w / h;
   scenes.terrain.camera.updateProjectionMatrix();
-}
-
-window.addEventListener('resize', applyViewport);
+});
 
 function animate() {
   requestAnimationFrame(animate);

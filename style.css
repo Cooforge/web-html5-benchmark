@@ -551,20 +551,3 @@ button {
     justify-content: space-between;
   }
 }
-
-/* Ép giao diện nằm ngang khi trình duyệt không khóa được hướng màn hình */
-html.force-landscape body {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: var(--app-w);
-  height: var(--app-h);
-  transform-origin: 0 0;
-  transform: translateX(var(--app-h)) rotate(90deg);
-}
-
-html.force-landscape .run-hud-right {
-  top: 18px;
-  bottom: auto;
-  left: auto;
-}
