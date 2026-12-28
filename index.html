@@ -26,6 +26,8 @@
   <body>
     <div id="webgl-root" class="webgl-root" aria-label="Khung dựng hình 3D WebGL"></div>
 
+    <div id="pdf-stage" class="pdf-stage hidden"></div>
+
     <!-- Top Navigation Bar -->
     <header id="top-bar" class="top-bar">
       <button id="brand-btn" type="button" class="brand-btn">3D Benchmark</button>
@@ -71,6 +73,15 @@
             <div class="card-actions">
               <button id="preview-terrain-btn" type="button" class="link-btn">Xem trước</button>
               <button id="run-terrain-btn" type="button" class="accent-link terrain">Chạy 30s</button>
+            </div>
+          </article>
+
+          <article id="card-pdf" class="test-card">
+            <p class="eyebrow">Bài 3 · 30s · FPS, ms/frame, trang/s</p>
+            <h2>PDF Scroll Page Test</h2>
+            <p class="desc">Tự cuộn lên xuống PDF 1000 trang (chữ, hình, đồ họa) bằng PDF.js, màn hình dọc. Độ khó: trung bình.</p>
+            <div class="card-actions">
+              <button id="run-pdf-btn" type="button" class="accent-link pdf">Chạy 30s</button>
             </div>
           </article>
 
