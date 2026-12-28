@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3D Device Benchmark Suite</title>
+    <meta
+      name="description"
+      content="Test hiệu năng 3D trên thiết bị của bạn: Grass Rendering Test (FPS) và Terrain Rendering Test (FPS, Triangles/s) tự động toàn màn hình trong 60 giây."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./style.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="webgl-root" class="webgl-root" aria-label="Khung dựng hình 3D WebGL"></div>
+
+    <!-- Top Navigation Bar -->
+    <header id="top-bar" class="top-bar">
+      <button id="brand-btn" type="button" class="brand-btn">3D Benchmark</button>
+      <nav class="nav-links" aria-label="Điều hướng">
+        <button id="nav-grass" type="button" class="nav-link active">Grass Test</button>
+        <button id="nav-terrain" type="button" class="nav-link">Terrain Test</button>
+        <button id="nav-results" type="button" class="nav-link">Kết quả</button>
+      </nav>
+      <button id="start-suite-btn" type="button" class="btn-primary">Start (60s)</button>
+    </header>
+
+    <!-- Subtle Idle Readout -->
+    <div id="idle-readout" class="idle-readout">
+      <p id="idle-label" class="eyebrow">Bài 1 · Grass Rendering Test</p>
+      <p class="mono-line">
+        <span id="idle-fps">0.0 FPS</span>
+        <span class="sep">·</span>
+        <span id="idle-tri">0 tri/s</span>
+      </p>
+    </div>
+
+    <!-- Collapsible Bottom Control Dock -->
+    <section id="dock-wrap" class="dock-wrap" aria-label="Bảng chọn bài kiểm tra">
+      <button id="dock-toggle" type="button" class="dock-toggle" aria-expanded="true">
+        Ẩn bảng điều khiển
+      </button>
+      <div class="dock-panel">
+        <div class="dock-grid">
+          <article id="card-grass" class="test-card active">
+            <p class="eyebrow">Bài 1 · 30s · Đơn vị: FPS</p>
+            <h2>Grass Rendering Test</h2>
+            <p class="desc">Render hàng nghìn ngọn cỏ cong chuyển động theo làn gió trên sườn đồi.</p>
+            <div class="card-actions">
+              <button id="preview-grass-btn" type="button" class="link-btn">Xem trước</button>
+              <button id="run-grass-btn" type="button" class="accent-link grass">Chạy 30s</button>
+            </div>
+          </article>
+
+          <article id="card-terrain" class="test-card">
+            <p class="eyebrow">Bài 2 · 30s · FPS, Triangles/s</p>
+            <h2>Terrain Rendering Test</h2>
+            <p class="desc">Hiển thị địa hình dãy núi 3D ánh sáng vàng ấm và sương mù chiều sâu.</p>
+            <div class="card-actions">
+              <button id="preview-terrain-btn" type="button" class="link-btn">Xem trước</button>
+              <button id="run-terrain-btn" type="button" class="accent-link terrain">Chạy 30s</button>
+            </div>
+          </article>
+
+          <div class="dock-cta">
+            <button id="dock-start-btn" type="button" class="btn-primary full">
+              Chạy 60s toàn màn hình
+            </button>
+            <button id="dock-results-btn" type="button" class="btn-secondary full">
+              Xem lịch sử
+            </button>
+          </div>
+        </div>
+        <div class="dock-meta">
+          <span id="detail-label">48,000 ngọn cỏ động</span>
+          <span>Nhấn Start tự động đếm ngược 3s và chạy 2 bài (30s/bài)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Fullscreen 3s Countdown Overlay -->
+    <div id="countdown-overlay" class="overlay hidden" role="status" aria-live="assertive">
+      <p id="countdown-subtitle" class="overlay-subtitle">Chuẩn bị chạy tự động 60s toàn màn hình</p>
+      <div id="countdown-digit" class="countdown-digit">3</div>
+      <p id="countdown-test" class="overlay-detail">Bài 1 · Grass Rendering Test</p>
+      <button id="cancel-countdown-btn" type="button" class="btn-secondary mt-lg">Hủy benchmark</button>
+    </div>
+
+    <!-- Active Running Corner HUD -->
+    <div id="run-hud-left" class="run-hud run-hud-left hidden">
+      <p id="run-title" class="eyebrow">Bài 1/2 · Grass Rendering Test</p>
+      <p class="mono-line strong">
+        <span id="run-phase-clock">0:00 / 0:30</span>
+        <span id="run-total-clock" class="muted">Tổng 0:00 / 1:00</span>
+      </p>
+    </div>
+
+    <div id="run-hud-right" class="run-hud run-hud-right hidden">
+      <div class="metric-box">
+        <span class="eyebrow">FPS</span>
+        <span id="run-fps" class="metric-val">0.0</span>
+      </div>
+      <div class="metric-box divided">
+        <span id="run-sub-label" class="eyebrow">Frame time</span>
+        <span id="run-sub-val" class="metric-val small">0.0 ms</span>
+      </div>
+      <button id="stop-run-btn" type="button" class="btn-stop">Dừng</button>
+    </div>
+
+    <div id="progress-rail" class="progress-rail hidden">
+      <div id="progress-fill" class="progress-fill"></div>
+    </div>
+
+    <!-- Results Modal -->
+    <div id="results-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="results-title">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <div>
+            <p id="results-device" class="eyebrow">Báo cáo hiệu năng thiết bị</p>
+            <h2 id="results-title">Kết quả Benchmark 3D</h2>
+          </div>
+          <button id="close-results-btn" type="button" class="icon-btn" aria-label="Đóng">×</button>
+        </div>
+
+        <div id="results-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
